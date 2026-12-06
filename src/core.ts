@@ -1,0 +1,48 @@
+export {
+  DEFAULT_REASONING_EFFORT_OPTIONS,
+  type AiModelOption,
+  type AiProviderOption,
+  type ChatFolder,
+  type ChatMessage,
+  type ChatMessageApproval,
+  type ChatMessagePart,
+  type ChatMessageRole,
+  type ChatMessageStatus,
+  type ChatThread,
+  type CreateThreadInput,
+  type GroupedModelOptions,
+  type ReasoningEffort,
+  type ReasoningEffortOption,
+  type SidebarGroupedThreads,
+  type StarterPromptItem,
+  type StreamChunk,
+  type StreamRequest,
+  type StreamTransport,
+  type StreamTransportFn,
+  type StreamTransportObject,
+  type ToolApprovalDecision,
+  type ToolApprovalStatus,
+  type UpdateThreadSettingsInput,
+  type WorkspacePersistenceAdapter,
+  type WorkspaceStatus,
+} from "./core/types";
+
+export {
+  applyStreamChunkToMessage,
+  deriveProvidersFromModels,
+  deriveThreadTitle,
+  extractChatErrorMessage,
+  groupModelsByProvider,
+  groupThreadsForSidebar,
+  isAbortError,
+  normalizeReasoningEffort,
+  resolveModelCatalog,
+} from "./core/helpers";
+
+export {
+  createSseStreamTransport,
+  parseSseEventBlock,
+  type HeadersInput,
+  type SseStreamTransport,
+  type SseStreamTransportOptions,
+} from "./core/sse-transport";

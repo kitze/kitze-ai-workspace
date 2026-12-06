@@ -1,0 +1,73 @@
+{
+  "name": "@kitze/ai-workspace",
+  "version": "0.1.0",
+  "description": "Framework-agnostic React 19 multi-thread AI chat workspace with folders, sidebar CRUD, model and effort picker, starter prompts, and SSE streaming transport",
+  "type": "module",
+  "sideEffects": false,
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./core": {
+      "types": "./dist/core.d.ts",
+      "import": "./dist/core.js"
+    },
+    "./react": {
+      "types": "./dist/react.d.ts",
+      "import": "./dist/react.js"
+    }
+  },
+  "scripts": {
+    "build": "node -e \"require('fs').rmSync('dist', { recursive: true, force: true })\" && tsup",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "prepublishOnly": "pnpm typecheck && pnpm test && pnpm build"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "license": "MIT",
+  "author": "Kitze",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/kitze/kitze-ai-workspace.git"
+  },
+  "homepage": "https://github.com/kitze/kitze-ai-workspace#readme",
+  "bugs": {
+    "url": "https://github.com/kitze/kitze-ai-workspace/issues"
+  },
+  "keywords": [
+    "react",
+    "ai",
+    "chat",
+    "llm",
+    "sse",
+    "streaming",
+    "laravel",
+    "nextjs",
+    "typescript",
+    "kitze"
+  ],
+  "peerDependencies": {
+    "react": ">=19",
+    "react-dom": ">=19"
+  },
+  "devDependencies": {
+    "@testing-library/react": "^16.3.0",
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "jsdom": "^26.1.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "tsup": "^8.5.0",
+    "typescript": "^5.8.3",
+    "vitest": "^3.2.4"
+  }
+}
