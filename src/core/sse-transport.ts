@@ -251,22 +251,34 @@ function parseLegacyDataStreamLine(line: string): StreamChunk | null {
  * - OpenAI-compatible `choices[0].delta` SSE frames
  * - Vercel AI SDK legacy data-stream lines (`0:"..."`, `g:"..."`, `3:"..."`, `d:{...}`)
  */
-export function parseSseEventBlock(
+interface ParsedSseBlockResult {
+  chunks: StreamChunk[];
+  done: boolean;
+  sawFrame: boolean;
+}
+
+function parseSseEventBlockDetailed(
   block: string,
   customParser?: SseStreamTransportOptions["parseEvent"]
-): StreamChunk[] {
+): ParsedSseBlockResult {
   const lines = block.split(/\r?\n/);
   const dataLines: string[] = [];
   const legacyChunks: StreamChunk[] = [];
   let eventName: string | undefined;
+  let sawCommentOrControl = false;
 
   for (const line of lines) {
-    if (!line || line.startsWith(":")) {
+    if (!line) {
+      continue;
+    }
+    if (line.startsWith(":")) {
+      sawCommentOrControl = true;
       continue;
     }
 
     if (line.startsWith("event:")) {
       eventName = line.slice(6).trim();
+      sawCommentOrControl = true;
       continue;
     }
 
@@ -277,6 +289,7 @@ export function parseSseEventBlock(
     }
 
     if (line.startsWith("id:") || line.startsWith("retry:")) {
+      sawCommentOrControl = true;
       continue;
     }
 
@@ -287,43 +300,82 @@ export function parseSseEventBlock(
   }
 
   if (dataLines.length === 0) {
-    return legacyChunks;
+    return {
+      chunks: legacyChunks,
+      done: false,
+      sawFrame: legacyChunks.length > 0 || sawCommentOrControl,
+    };
   }
 
-  const rawData = dataLines.join("\n").trim();
-  if (!rawData || rawData === "[DONE]") {
-    return legacyChunks;
+  const rawData = dataLines.join("\n");
+  if (rawData.length === 0) {
+    return {
+      chunks: legacyChunks,
+      done: false,
+      sawFrame: true,
+    };
+  }
+
+  if (rawData.trim() === "[DONE]") {
+    return {
+      chunks: legacyChunks,
+      done: true,
+      sawFrame: true,
+    };
   }
 
   if (customParser) {
     const customResult = customParser(rawData, eventName);
     if (customResult !== undefined) {
       if (customResult === null) {
-        return legacyChunks;
+        return { chunks: legacyChunks, done: false, sawFrame: true };
       }
-      return Array.isArray(customResult)
-        ? [...legacyChunks, ...customResult]
-        : [...legacyChunks, customResult];
+      return {
+        chunks: Array.isArray(customResult)
+          ? [...legacyChunks, ...customResult]
+          : [...legacyChunks, customResult],
+        done: false,
+        sawFrame: true,
+      };
     }
   }
 
   try {
-    const parsed = JSON.parse(rawData) as RawSsePayload;
-    if (parsed && typeof parsed === "object") {
-      if (!parsed.type && eventName) {
-        parsed.type = eventName;
+    const parsed: unknown = JSON.parse(rawData);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const record = parsed as RawSsePayload;
+      if (!record.type && eventName) {
+        record.type = eventName;
       }
-      return [...legacyChunks, ...parseJsonPayloadToChunks(parsed)];
+      return {
+        chunks: [...legacyChunks, ...parseJsonPayloadToChunks(record)],
+        done: false,
+        sawFrame: true,
+      };
     }
   } catch {
-    // Plain text SSE data line fallback when not JSON.
-    if (eventName === "error") {
-      return [...legacyChunks, { type: "error", error: rawData }];
-    }
-    return [...legacyChunks, { type: "text-delta", delta: rawData }];
+    // Plain text SSE data line fallback when not a JSON object.
   }
 
-  return legacyChunks;
+  if (eventName === "error") {
+    return {
+      chunks: [...legacyChunks, { type: "error", error: rawData }],
+      done: false,
+      sawFrame: true,
+    };
+  }
+  return {
+    chunks: [...legacyChunks, { type: "text-delta", delta: rawData }],
+    done: false,
+    sawFrame: true,
+  };
+}
+
+export function parseSseEventBlock(
+  block: string,
+  customParser?: SseStreamTransportOptions["parseEvent"]
+): StreamChunk[] {
+  return parseSseEventBlockDetailed(block, customParser).chunks;
 }
 
 async function defaultParseError(response: Response): Promise<string> {
@@ -408,6 +460,34 @@ export function createSseStreamTransport(
         throw new Error(message);
       }
 
+      const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
+      if (!parseEvent && contentType.includes("application/json")) {
+        const bodyText = await response.text().catch(() => "");
+        let message = "Expected a streaming SSE response, but received JSON.";
+        if (bodyText.trim()) {
+          try {
+            const parsed: unknown = JSON.parse(bodyText);
+            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+              const rec = parsed as Record<string, unknown>;
+              const errStr =
+                typeof rec.error === "string"
+                  ? rec.error
+                  : typeof rec.message === "string"
+                    ? rec.message
+                    : typeof rec.detail === "string"
+                      ? rec.detail
+                      : null;
+              if (errStr && errStr.trim()) {
+                message = errStr.trim();
+              }
+            }
+          } catch {
+            // Keep default protocol mismatch message.
+          }
+        }
+        throw new Error(message);
+      }
+
       if (!response.body) {
         throw new Error("Streaming response body is unavailable.");
       }
@@ -415,14 +495,19 @@ export function createSseStreamTransport(
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
       let buffer = "";
+      let reachedEof = false;
+      let streamDone = false;
+      let sawProtocolFrame = false;
+      let totalBytesRead = 0;
 
       try {
-        while (true) {
+        while (!streamDone) {
           const { done, value } = await reader.read();
           if (done) {
+            reachedEof = true;
             break;
           }
-
+          totalBytesRead += value.byteLength;
           buffer += decoder.decode(value, { stream: true });
 
           // Support both double-newline SSE framing AND single-newline legacy data streams.
@@ -433,9 +518,16 @@ export function createSseStreamTransport(
               if (!block.trim()) {
                 continue;
               }
-              const chunks = parseSseEventBlock(block, parseEvent);
-              for (const chunk of chunks) {
+              const parsed = parseSseEventBlockDetailed(block, parseEvent);
+              if (parsed.sawFrame) {
+                sawProtocolFrame = true;
+              }
+              for (const chunk of parsed.chunks) {
                 yield chunk;
+              }
+              if (parsed.done) {
+                streamDone = true;
+                break;
               }
             }
           } else if (
@@ -448,30 +540,62 @@ export function createSseStreamTransport(
               if (!line.trim()) {
                 continue;
               }
-              const chunks = parseSseEventBlock(line, parseEvent);
-              for (const chunk of chunks) {
+              const parsed = parseSseEventBlockDetailed(line, parseEvent);
+              if (parsed.sawFrame) {
+                sawProtocolFrame = true;
+              }
+              for (const chunk of parsed.chunks) {
                 yield chunk;
+              }
+              if (parsed.done) {
+                streamDone = true;
+                break;
               }
             }
           }
         }
 
-        // Flush any multi-byte UTF-8 remainder in TextDecoder.
-        buffer += decoder.decode();
+        if (!streamDone) {
+          // Flush any multi-byte UTF-8 remainder in TextDecoder.
+          buffer += decoder.decode();
 
-        if (buffer.trim()) {
-          const trailingBlocks = buffer.split(/\r?\n\r?\n/);
-          for (const block of trailingBlocks) {
-            if (!block.trim()) {
-              continue;
+          if (buffer.trim()) {
+            const trailingBlocks = buffer.split(/\r?\n\r?\n/);
+            for (const block of trailingBlocks) {
+              if (!block.trim()) {
+                continue;
+              }
+              const parsed = parseSseEventBlockDetailed(block, parseEvent);
+              if (parsed.sawFrame) {
+                sawProtocolFrame = true;
+              }
+              for (const chunk of parsed.chunks) {
+                yield chunk;
+              }
+              if (parsed.done) {
+                streamDone = true;
+                break;
+              }
             }
-            const chunks = parseSseEventBlock(block, parseEvent);
-            for (const chunk of chunks) {
-              yield chunk;
+          }
+
+          if (!sawProtocolFrame && !parseEvent) {
+            if (totalBytesRead === 0) {
+              throw new Error("Streaming response ended without any events.");
             }
+            throw new Error(
+              "Streaming response did not contain any valid SSE frames."
+            );
           }
         }
       } finally {
+        if (!reachedEof) {
+          try {
+            await reader.cancel();
+          } catch {
+            // Preserve the original stream error.
+          }
+        }
         reader.releaseLock();
       }
     },

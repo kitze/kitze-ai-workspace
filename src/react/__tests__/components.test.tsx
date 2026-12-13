@@ -268,4 +268,87 @@ describe("AiWorkspace & components", () => {
       approved: true,
     });
   });
+
+  it("renders standalone tool-approval-request parts, keeps provider picker unlocked when unconfigured, and avoids destructive retry on persistence errors", async () => {
+    const onToolApproval = vi.fn();
+    render(
+      <ChatMessageList
+        messages={[
+          {
+            id: "a2",
+            role: "assistant",
+            content: "Confirm standalone tool.",
+            parts: [
+              {
+                type: "tool-approval-request",
+                toolCallId: "tc-only",
+                approvalId: "ap-only",
+                toolName: "drop_index",
+                input: { index: "idx_old" },
+                status: "pending",
+              },
+            ],
+          },
+        ]}
+        onToolApproval={onToolApproval}
+      />
+    );
+    expect(screen.getByText("drop_index")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Deny" }));
+    expect(onToolApproval).toHaveBeenCalledWith({
+      messageId: "a2",
+      approvalId: "ap-only",
+      approved: false,
+    });
+
+    // Unconfigured provider does not lock provider selector, and rename error does not offer destructive Retry
+    const transportSpy = vi.fn();
+    const transport: StreamTransport = async function* (req) {
+      transportSpy(req);
+      yield { type: "text-delta", delta: "ok" };
+      yield { type: "finish" };
+    };
+    const renameThread = vi.fn().mockRejectedValue(new Error("Rename failed"));
+
+    render(
+      <AiWorkspace
+        transport={transport}
+        adapter={{ renameThread }}
+        providers={[
+          { id: "openai", name: "OpenAI", configured: true },
+          { id: "anthropic", name: "Anthropic", configured: false },
+        ]}
+        models={[
+          { id: "gpt-5", name: "GPT-5", provider: "openai", defaultForProvider: true },
+          { id: "claude-4", name: "Claude 4", provider: "anthropic", defaultForProvider: true },
+        ]}
+        initialThreads={[{ id: "t1", title: "Existing" }]}
+        initialMessages={[
+          { id: "u1", role: "user", content: "Hello" },
+          { id: "m1", role: "assistant", content: "Existing reply" },
+        ]}
+      />
+    );
+
+    const providerSelect = screen.getByLabelText("Provider") as HTMLSelectElement;
+    fireEvent.change(providerSelect, { target: { value: "anthropic" } });
+    expect(providerSelect.value).toBe("anthropic");
+    expect(providerSelect.disabled).toBe(false);
+
+    // Switch back to configured provider
+    fireEvent.change(providerSelect, { target: { value: "openai" } });
+    expect(providerSelect.value).toBe("openai");
+
+    // Trigger persistence error via inline rename -> Retry button must NOT appear
+    fireEvent.click(screen.getByRole("button", { name: "Rename thread Existing" }));
+    const renameInput = screen.getByLabelText("Rename Existing");
+    fireEvent.change(renameInput, { target: { value: "Renamed" } });
+    fireEvent.keyDown(renameInput, { key: "Enter" });
+
+    await waitFor(() => {
+      expect(screen.getByRole("alert").textContent).toContain("Rename failed");
+    });
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+    expect(transportSpy).not.toHaveBeenCalled();
+  });
 });

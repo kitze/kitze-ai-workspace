@@ -60,6 +60,8 @@ export interface UseAiWorkspaceOptions {
   onActiveThreadChange?: (threadId: string | null) => void;
 }
 
+export type WorkspaceErrorSource = "stream" | "persistence";
+
 export interface UseAiWorkspaceReturn {
   folders: ChatFolder[];
   threads: ChatThread[];
@@ -80,11 +82,13 @@ export interface UseAiWorkspaceReturn {
   status: WorkspaceStatus;
   isStreaming: boolean;
   error: string | null;
+  errorSource: WorkspaceErrorSource | null;
   clearError: () => void;
   approvingId: string | null;
+  pendingApprovalIds: ReadonlySet<string>;
 
   selectThread: (threadId: string | null) => Promise<void>;
-  createThread: (input?: CreateThreadInput) => Promise<ChatThread>;
+  createThread: (input?: CreateThreadInput) => Promise<ChatThread | null>;
   renameThread: (threadId: string, title: string) => Promise<void>;
   deleteThread: (threadId: string) => Promise<void>;
   moveThread: (threadId: string, folderId: string | null) => Promise<void>;
@@ -105,6 +109,84 @@ export interface UseAiWorkspaceReturn {
 }
 
 const UNASSIGNED_THREAD_KEY = "__new_thread__";
+
+function resolveProviderAndModelSelection(params: {
+  models: readonly AiModelOption[];
+  providers: readonly AiProviderOption[];
+  preferredProviderId?: string | null;
+  preferredModelId?: string | null;
+  defaultProviderId?: string;
+  defaultModelId?: string;
+}): { providerId: string; modelId: string } {
+  const {
+    models,
+    providers,
+    preferredProviderId,
+    preferredModelId,
+    defaultProviderId,
+    defaultModelId,
+  } = params;
+
+  const pickModelForProvider = (pid: string): AiModelOption | undefined =>
+    models.find((m) => m.provider === pid && m.defaultForProvider) ??
+    models.find((m) => m.provider === pid);
+
+  // 1. Explicit model + optional provider
+  if (preferredModelId) {
+    const exact = models.find((m) => m.id === preferredModelId);
+    if (exact) {
+      if (!preferredProviderId || exact.provider === preferredProviderId) {
+        return { providerId: exact.provider, modelId: exact.id };
+      }
+    } else if (!preferredProviderId) {
+      return {
+        providerId: defaultProviderId ?? providers[0]?.id ?? "",
+        modelId: preferredModelId,
+      };
+    }
+  }
+
+  // 2. Explicit preferred provider (e.g. thread.providerId)
+  if (preferredProviderId) {
+    const picked = pickModelForProvider(preferredProviderId);
+    return {
+      providerId: preferredProviderId,
+      modelId: picked?.id ?? preferredModelId ?? defaultModelId ?? "",
+    };
+  }
+
+  // 3. Explicit defaultModelId (matching defaultProviderId if both provided)
+  if (defaultModelId) {
+    const exact = models.find((m) => m.id === defaultModelId);
+    if (exact && (!defaultProviderId || exact.provider === defaultProviderId)) {
+      return { providerId: exact.provider, modelId: exact.id };
+    }
+  }
+
+  // 4. Explicit defaultProviderId
+  if (defaultProviderId) {
+    const picked = pickModelForProvider(defaultProviderId);
+    return {
+      providerId: defaultProviderId,
+      modelId: picked?.id ?? defaultModelId ?? "",
+    };
+  }
+
+  // 5. Fallback to defaultModelId or global catalog default
+  if (defaultModelId) {
+    const exact = models.find((m) => m.id === defaultModelId);
+    if (exact) {
+      return { providerId: exact.provider, modelId: exact.id };
+    }
+  }
+
+  const fallbackModel =
+    models.find((m) => m.defaultForProvider) ?? models[0] ?? null;
+  return {
+    providerId: fallbackModel?.provider ?? providers[0]?.id ?? "",
+    modelId: fallbackModel?.id ?? defaultModelId ?? "",
+  };
+}
 
 function invokeTransport(
   transport: StreamTransport,
@@ -182,31 +264,31 @@ export function useAiWorkspace(
     [models, rawProviders]
   );
 
-  const initialModel = useMemo(() => {
-    if (activeThread?.modelId) {
-      const threadMatch = models.find((m) => m.id === activeThread.modelId);
-      if (threadMatch) {
-        return threadMatch;
-      }
-    }
-    if (defaultModelId) {
-      const explicit = models.find((m) => m.id === defaultModelId);
-      if (explicit) {
-        return explicit;
-      }
-    }
-    return models.find((m) => m.defaultForProvider) ?? models[0] ?? null;
-  }, [activeThread?.modelId, defaultModelId, models]);
+  const initialSelection = useMemo(
+    () =>
+      resolveProviderAndModelSelection({
+        models,
+        providers,
+        preferredProviderId: activeThread?.providerId,
+        preferredModelId: activeThread?.modelId,
+        defaultProviderId,
+        defaultModelId,
+      }),
+    [
+      models,
+      providers,
+      activeThread?.providerId,
+      activeThread?.modelId,
+      defaultProviderId,
+      defaultModelId,
+    ]
+  );
 
   const [selectedModelId, setSelectedModelId] = useState<string>(
-    initialModel?.id ?? defaultModelId ?? ""
+    initialSelection.modelId
   );
   const [selectedProviderId, setSelectedProviderId] = useState<string>(
-    activeThread?.providerId ??
-      initialModel?.provider ??
-      defaultProviderId ??
-      providers[0]?.id ??
-      ""
+    initialSelection.providerId
   );
   const [effort, setEffortState] = useState<ReasoningEffort>(() =>
     normalizeReasoningEffort(activeThread?.effort, defaultEffort)
@@ -215,18 +297,72 @@ export function useAiWorkspace(
   const [draft, setDraft] = useState("");
   const [status, setStatus] = useState<WorkspaceStatus>("idle");
   const [error, setError] = useState<string | null>(null);
+  const [errorSource, setErrorSource] = useState<WorkspaceErrorSource | null>(
+    null
+  );
   const [isLoadingMessages, setIsLoadingMessages] = useState(false);
-  const [approvingId, setApprovingId] = useState<string | null>(null);
+  const [pendingApprovalIds, setPendingApprovalIds] = useState<Set<string>>(
+    () => new Set()
+  );
+
+  const approvingId = useMemo(() => {
+    const first = pendingApprovalIds.values().next();
+    return first.done ? null : first.value;
+  }, [pendingApprovalIds]);
 
   const abortRef = useRef<AbortController | null>(null);
   const streamingRef = useRef(false);
+  const streamGenRef = useRef(0);
+  const activeStreamBucketRef = useRef<string | null>(null);
+  const activeStreamAssistantIdRef = useRef<string | null>(null);
   const loadSeqRef = useRef(0);
+  const loadingThreadIdRef = useRef<string | null>(null);
+  const hydratedThreadIdsRef = useRef<Set<string>>(
+    new Set([
+      ...(initialMessagesByThread ? Object.keys(initialMessagesByThread) : []),
+      ...(initialMessages.length > 0 && resolvedInitialActiveId
+        ? [resolvedInitialActiveId]
+        : []),
+    ])
+  );
+  const localThreadIdsRef = useRef<Set<string>>(new Set());
+  const threadIdRemapRef = useRef<Map<string, string>>(new Map());
+  const messageIdRemapRef = useRef<Map<string, string>>(new Map());
+  const settingsQueueRef = useRef<Map<string, Promise<void>>>(new Map());
+  const settingsSeqRef = useRef<Map<string, number>>(new Map());
+
   const threadsRef = useRef(threads);
   threadsRef.current = threads;
   const activeThreadIdRef = useRef(activeThreadId);
   activeThreadIdRef.current = activeThreadId;
   const messagesByThreadRef = useRef(messagesByThread);
   messagesByThreadRef.current = messagesByThread;
+  const selectedProviderIdRef = useRef(selectedProviderId);
+  selectedProviderIdRef.current = selectedProviderId;
+  const selectedModelIdRef = useRef(selectedModelId);
+  selectedModelIdRef.current = selectedModelId;
+  const effortRef = useRef(effort);
+  effortRef.current = effort;
+
+  const resolveCurrentThreadKey = useCallback((key: string): string => {
+    let curr = key;
+    const seen = new Set<string>();
+    while (threadIdRemapRef.current.has(curr) && !seen.has(curr)) {
+      seen.add(curr);
+      curr = threadIdRemapRef.current.get(curr)!;
+    }
+    return curr;
+  }, []);
+
+  const resolveCurrentMessageId = useCallback((id: string): string => {
+    let curr = id;
+    const seen = new Set<string>();
+    while (messageIdRemapRef.current.has(curr) && !seen.has(curr)) {
+      seen.add(curr);
+      curr = messageIdRemapRef.current.get(curr)!;
+    }
+    return curr;
+  }, []);
 
   const activeKey = activeThreadId ?? UNASSIGNED_THREAD_KEY;
   const messages = useMemo(
@@ -235,25 +371,55 @@ export function useAiWorkspace(
   );
 
   const activeModel = useMemo(
-    () => models.find((m) => m.id === selectedModelId) ?? models[0] ?? null,
-    [models, selectedModelId]
+    () =>
+      models.find(
+        (m) => m.id === selectedModelId && m.provider === selectedProviderId
+      ) ??
+      models.find((m) => m.id === selectedModelId) ??
+      models.find((m) => m.provider === selectedProviderId) ??
+      models[0] ??
+      null,
+    [models, selectedModelId, selectedProviderId]
   );
 
   const isStreaming = status === "streaming";
 
-  // Sync model/provider/effort when active thread switches to one with saved settings.
+  // Sync model/provider/effort cohesively whenever active thread changes.
+  const prevSyncedThreadIdRef = useRef<string | null>(resolvedInitialActiveId);
   useEffect(() => {
     if (!activeThread) {
+      prevSyncedThreadIdRef.current = null;
       return;
     }
-    if (activeThread.modelId) {
-      setSelectedModelId(activeThread.modelId);
-    }
-    if (activeThread.providerId) {
-      setSelectedProviderId(activeThread.providerId);
+    const threadChanged = prevSyncedThreadIdRef.current !== activeThread.id;
+    prevSyncedThreadIdRef.current = activeThread.id;
+
+    if (
+      threadChanged ||
+      activeThread.providerId !== undefined ||
+      activeThread.modelId !== undefined
+    ) {
+      const resolved = resolveProviderAndModelSelection({
+        models,
+        providers,
+        preferredProviderId: activeThread.providerId,
+        preferredModelId: activeThread.modelId,
+        defaultProviderId,
+        defaultModelId,
+      });
+      if (resolved.providerId) {
+        setSelectedProviderId(resolved.providerId);
+      }
+      if (resolved.modelId) {
+        setSelectedModelId(resolved.modelId);
+      }
     }
     if (activeThread.effort) {
-      setEffortState(normalizeReasoningEffort(activeThread.effort, defaultEffort));
+      setEffortState(
+        normalizeReasoningEffort(activeThread.effort, defaultEffort)
+      );
+    } else if (threadChanged) {
+      setEffortState(defaultEffort);
     }
   }, [
     activeThread?.id,
@@ -261,139 +427,239 @@ export function useAiWorkspace(
     activeThread?.providerId,
     activeThread?.effort,
     defaultEffort,
+    defaultModelId,
+    defaultProviderId,
+    models,
+    providers,
   ]);
 
   // Abort in-flight stream on unmount.
   useEffect(() => {
     return () => {
+      streamGenRef.current += 1;
+      streamingRef.current = false;
       abortRef.current?.abort();
       abortRef.current = null;
+      loadSeqRef.current += 1;
+      loadingThreadIdRef.current = null;
     };
   }, []);
 
   const reportError = useCallback(
-    (err: unknown) => {
+    (err: unknown, source: WorkspaceErrorSource = "persistence") => {
       const message = extractChatErrorMessage(err);
       setError(message);
-      onError?.(err instanceof Error ? err : new Error(message));
+      setErrorSource(source);
+      try {
+        onError?.(err instanceof Error ? err : new Error(message));
+      } catch {
+        // Ignore consumer error-handler failures.
+      }
     },
     [onError]
   );
 
   const clearError = useCallback(() => {
     setError(null);
+    setErrorSource(null);
     setStatus((prev) => (prev === "error" ? "idle" : prev));
   }, []);
 
-  const stop = useCallback(() => {
+  const cancelActiveStream = useCallback(() => {
+    const hadActive = Boolean(abortRef.current) || streamingRef.current;
+    streamGenRef.current += 1;
     streamingRef.current = false;
     if (abortRef.current) {
       abortRef.current.abort();
       abortRef.current = null;
     }
-    const key = activeThreadIdRef.current ?? UNASSIGNED_THREAD_KEY;
-    setMessagesByThread((prev) => {
-      const list = prev[key];
-      if (!list) {
-        return prev;
-      }
-      return {
-        ...prev,
-        [key]: list.map((msg) =>
-          msg.status === "streaming" ? { ...msg, status: "complete" } : msg
-        ),
-      };
-    });
+    const bucketKey = activeStreamBucketRef.current;
+    const assistantId = activeStreamAssistantIdRef.current;
+    activeStreamBucketRef.current = null;
+    activeStreamAssistantIdRef.current = null;
+
+    if (bucketKey) {
+      const currentBucket = resolveCurrentThreadKey(bucketKey);
+      const currentAssistantId = assistantId
+        ? resolveCurrentMessageId(assistantId)
+        : null;
+      setMessagesByThread((prev) => {
+        const list = prev[currentBucket];
+        if (!list) {
+          return prev;
+        }
+        return {
+          ...prev,
+          [currentBucket]: list.map((msg) =>
+            (currentAssistantId ? msg.id === currentAssistantId : true) &&
+            msg.status === "streaming"
+              ? { ...msg, status: "complete" }
+              : msg
+          ),
+        };
+      });
+    }
+    if (hadActive) {
+      setStatus("idle");
+    }
+  }, [resolveCurrentMessageId, resolveCurrentThreadKey]);
+
+  const stop = useCallback(() => {
+    cancelActiveStream();
     setStatus("idle");
+  }, [cancelActiveStream]);
+
+  const invalidatePendingLoad = useCallback(() => {
+    loadSeqRef.current += 1;
+    loadingThreadIdRef.current = null;
+    setIsLoadingMessages(false);
   }, []);
 
-  const selectThread = useCallback(
-    async (threadId: string | null) => {
-      if (abortRef.current) {
-        abortRef.current.abort();
-        abortRef.current = null;
-        setStatus("idle");
+  const loadThreadHistory = useCallback(
+    async (threadId: string) => {
+      if (!adapter?.loadThreadMessages) {
+        return;
       }
-
-      setActiveThreadId(threadId);
-      setError(null);
-      onActiveThreadChange?.(threadId);
-
-      if (threadId && adapter?.loadThreadMessages) {
-        const seq = ++loadSeqRef.current;
-        setIsLoadingMessages(true);
-        try {
-          const loaded = await adapter.loadThreadMessages(threadId);
-          if (loadSeqRef.current === seq) {
-            setMessagesByThread((prev) => ({
-              ...prev,
-              [threadId]: [...loaded],
-            }));
-          }
-        } catch (err) {
-          if (loadSeqRef.current === seq) {
-            reportError(err);
-          }
-        } finally {
-          if (loadSeqRef.current === seq) {
-            setIsLoadingMessages(false);
-          }
+      const seq = ++loadSeqRef.current;
+      loadingThreadIdRef.current = threadId;
+      setIsLoadingMessages(true);
+      try {
+        const loaded = await adapter.loadThreadMessages(threadId);
+        if (loadSeqRef.current === seq) {
+          hydratedThreadIdsRef.current.add(threadId);
+          setMessagesByThread((prev) => ({
+            ...prev,
+            [threadId]: [...loaded],
+          }));
+        }
+      } catch (err) {
+        if (loadSeqRef.current === seq) {
+          reportError(err, "persistence");
+        }
+      } finally {
+        if (loadSeqRef.current === seq) {
+          loadingThreadIdRef.current = null;
+          setIsLoadingMessages(false);
         }
       }
     },
-    [adapter, onActiveThreadChange, reportError]
+    [adapter, reportError]
   );
 
-  const createThread = useCallback(
-    async (input: CreateThreadInput = {}): Promise<ChatThread> => {
-      if (abortRef.current) {
-        abortRef.current.abort();
-        abortRef.current = null;
-        setStatus("idle");
+  // Hydrate initial active thread if metadata was supplied without preloaded messages.
+  const initialHydrationTriggeredRef = useRef(false);
+  useEffect(() => {
+    if (initialHydrationTriggeredRef.current) {
+      return;
+    }
+    initialHydrationTriggeredRef.current = true;
+    if (
+      resolvedInitialActiveId &&
+      adapter?.loadThreadMessages &&
+      !hydratedThreadIdsRef.current.has(resolvedInitialActiveId)
+    ) {
+      void loadThreadHistory(resolvedInitialActiveId);
+    }
+  }, [adapter, loadThreadHistory, resolvedInitialActiveId]);
+
+  const selectThread = useCallback(
+    async (threadId: string | null) => {
+      cancelActiveStream();
+      invalidatePendingLoad();
+
+      activeThreadIdRef.current = threadId;
+      setActiveThreadId(threadId);
+      setError(null);
+      setErrorSource(null);
+      setStatus("idle");
+      try {
+        onActiveThreadChange?.(threadId);
+      } catch {
+        // Ignore consumer navigation callback error.
       }
 
-      const payload: CreateThreadInput = {
-        title: input.title ?? "New chat",
-        folderId: input.folderId ?? null,
-        providerId: input.providerId ?? (selectedProviderId || undefined),
-        modelId: input.modelId ?? (selectedModelId || undefined),
-        effort: input.effort ?? effort,
-      };
-
-      const now = new Date().toISOString();
-      const created: ChatThread = adapter?.createThread
-        ? await adapter.createThread(payload)
-        : {
-            id: createLocalId("thread"),
-            title: payload.title ?? "New chat",
-            folderId: payload.folderId ?? null,
-            pinned: false,
-            providerId: payload.providerId ?? null,
-            modelId: payload.modelId ?? null,
-            effort: payload.effort ?? effort,
-            createdAt: now,
-            updatedAt: now,
-          };
-
-      setThreads((prev) => [
-        created,
-        ...prev.filter((item) => item.id !== created.id),
-      ]);
-      setMessagesByThread((prev) => ({
-        ...prev,
-        [created.id]: prev[created.id] ?? [],
-      }));
-      setActiveThreadId(created.id);
-      setError(null);
-      onActiveThreadChange?.(created.id);
-      return created;
+      if (threadId && adapter?.loadThreadMessages) {
+        await loadThreadHistory(threadId);
+      }
     },
     [
       adapter,
-      effort,
+      cancelActiveStream,
+      invalidatePendingLoad,
+      loadThreadHistory,
       onActiveThreadChange,
-      selectedModelId,
-      selectedProviderId,
+    ]
+  );
+
+  const createThread = useCallback(
+    async (input: CreateThreadInput = {}): Promise<ChatThread | null> => {
+      const payload: CreateThreadInput = {
+        title: input.title ?? "New chat",
+        folderId: input.folderId ?? null,
+        providerId: input.providerId ?? (selectedProviderIdRef.current || undefined),
+        modelId: input.modelId ?? (selectedModelIdRef.current || undefined),
+        effort: input.effort ?? effortRef.current,
+      };
+
+      try {
+        const now = new Date().toISOString();
+        const isLocal = !adapter?.createThread;
+        const created: ChatThread = adapter?.createThread
+          ? await adapter.createThread(payload)
+          : {
+              id: createLocalId("thread"),
+              title: payload.title ?? "New chat",
+              folderId: payload.folderId ?? null,
+              pinned: false,
+              providerId: payload.providerId ?? null,
+              modelId: payload.modelId ?? null,
+              effort: payload.effort ?? effortRef.current,
+              createdAt: now,
+              updatedAt: now,
+            };
+
+        if (isLocal) {
+          localThreadIdsRef.current.add(created.id);
+        }
+        hydratedThreadIdsRef.current.add(created.id);
+
+        cancelActiveStream();
+        invalidatePendingLoad();
+
+        setThreads((prev) => {
+          const next = [
+            created,
+            ...prev.filter((item) => item.id !== created.id),
+          ];
+          threadsRef.current = next;
+          return next;
+        });
+        setMessagesByThread((prev) => ({
+          ...prev,
+          [created.id]: prev[created.id] ?? [],
+        }));
+        activeThreadIdRef.current = created.id;
+        setActiveThreadId(created.id);
+        setError(null);
+        setErrorSource(null);
+        setStatus("idle");
+        try {
+          onActiveThreadChange?.(created.id);
+        } catch {
+          // Ignore consumer navigation callback error.
+        }
+        return created;
+      } catch (err) {
+        reportError(err, "persistence");
+        return null;
+      }
+    },
+    [
+      adapter,
+      cancelActiveStream,
+      invalidatePendingLoad,
+      onActiveThreadChange,
+      reportError,
     ]
   );
 
@@ -413,7 +679,7 @@ export function useAiWorkspace(
           )
         );
       } catch (err) {
-        reportError(err);
+        reportError(err, "persistence");
       }
     },
     [adapter, reportError]
@@ -423,30 +689,60 @@ export function useAiWorkspace(
     async (threadId: string) => {
       try {
         await adapter?.deleteThread?.(threadId);
-        const remaining = threadsRef.current.filter(
+        localThreadIdsRef.current.delete(threadId);
+        hydratedThreadIdsRef.current.delete(threadId);
+
+        const remainingSync = threadsRef.current.filter(
           (thread) => thread.id !== threadId
         );
-        setThreads(remaining);
+        threadsRef.current = remainingSync;
+
+        setThreads((prev) => prev.filter((thread) => thread.id !== threadId));
+
         setMessagesByThread((prev) => {
           const next = { ...prev };
           delete next[threadId];
           return next;
         });
+
+        if (loadingThreadIdRef.current === threadId) {
+          invalidatePendingLoad();
+        }
+
         if (activeThreadIdRef.current === threadId) {
-          if (abortRef.current) {
-            abortRef.current.abort();
-            abortRef.current = null;
-            setStatus("idle");
+          const nextActiveToLoad = remainingSync[0]?.id ?? null;
+          cancelActiveStream();
+          invalidatePendingLoad();
+          activeThreadIdRef.current = nextActiveToLoad;
+          setActiveThreadId(nextActiveToLoad);
+          setError(null);
+          setErrorSource(null);
+          setStatus("idle");
+          try {
+            onActiveThreadChange?.(nextActiveToLoad);
+          } catch {
+            // Ignore consumer navigation callback error.
           }
-          const nextActive = remaining[0]?.id ?? null;
-          setActiveThreadId(nextActive);
-          onActiveThreadChange?.(nextActive);
+          if (
+            nextActiveToLoad &&
+            adapter?.loadThreadMessages &&
+            !hydratedThreadIdsRef.current.has(nextActiveToLoad)
+          ) {
+            await loadThreadHistory(nextActiveToLoad);
+          }
         }
       } catch (err) {
-        reportError(err);
+        reportError(err, "persistence");
       }
     },
-    [adapter, onActiveThreadChange, reportError]
+    [
+      adapter,
+      cancelActiveStream,
+      invalidatePendingLoad,
+      loadThreadHistory,
+      onActiveThreadChange,
+      reportError,
+    ]
   );
 
   const moveThread = useCallback(
@@ -553,14 +849,81 @@ export function useAiWorkspace(
     [adapter, reportError]
   );
 
+  const persistThreadSettings = useCallback(
+    (
+      threadId: string,
+      patch: { providerId?: string; modelId?: string; effort?: ReasoningEffort },
+      rollback: {
+        providerId?: string | null;
+        modelId?: string | null;
+        effort?: ReasoningEffort;
+      }
+    ) => {
+      if (!adapter?.updateThreadSettings) {
+        return;
+      }
+      const seq = (settingsSeqRef.current.get(threadId) ?? 0) + 1;
+      settingsSeqRef.current.set(threadId, seq);
+
+      const prevQueue = settingsQueueRef.current.get(threadId) ?? Promise.resolve();
+      const nextQueue = prevQueue
+        .catch(() => undefined)
+        .then(async () => {
+          try {
+            await adapter.updateThreadSettings?.(threadId, patch);
+          } catch (err) {
+            reportError(err, "persistence");
+            if (settingsSeqRef.current.get(threadId) === seq) {
+              setThreads((prev) =>
+                prev.map((t) =>
+                  t.id === threadId
+                    ? {
+                        ...t,
+                        providerId:
+                          rollback.providerId !== undefined
+                            ? rollback.providerId
+                            : t.providerId,
+                        modelId:
+                          rollback.modelId !== undefined
+                            ? rollback.modelId
+                            : t.modelId,
+                        effort:
+                          rollback.effort !== undefined
+                            ? rollback.effort
+                            : t.effort,
+                      }
+                    : t
+                )
+              );
+              if (activeThreadIdRef.current === threadId) {
+                if (rollback.providerId) {
+                  setSelectedProviderId(rollback.providerId);
+                }
+                if (rollback.modelId) {
+                  setSelectedModelId(rollback.modelId);
+                }
+                if (rollback.effort) {
+                  setEffortState(rollback.effort);
+                }
+              }
+            }
+          }
+        });
+      settingsQueueRef.current.set(threadId, nextQueue);
+    },
+    [adapter, reportError]
+  );
+
   const setProvider = useCallback(
     (providerId: string) => {
+      const prevProvider = selectedProviderIdRef.current;
+      const prevModel = selectedModelIdRef.current;
       setSelectedProviderId(providerId);
       const matchingModels = models.filter((m) => m.provider === providerId);
-      let nextModelId = selectedModelId;
+      let nextModelId = prevModel;
       if (
         matchingModels.length > 0 &&
-        !matchingModels.some((m) => m.id === selectedModelId)
+        !matchingModels.some((m) => m.id === prevModel)
       ) {
         const picked =
           matchingModels.find((m) => m.defaultForProvider) ?? matchingModels[0];
@@ -571,6 +934,7 @@ export function useAiWorkspace(
       }
       const currentId = activeThreadIdRef.current;
       if (currentId) {
+        const prevThread = threadsRef.current.find((t) => t.id === currentId);
         setThreads((prev) =>
           prev.map((t) =>
             t.id === currentId
@@ -578,25 +942,32 @@ export function useAiWorkspace(
               : t
           )
         );
-        void adapter?.updateThreadSettings?.(currentId, {
-          providerId,
-          modelId: nextModelId || undefined,
-        });
+        persistThreadSettings(
+          currentId,
+          { providerId, modelId: nextModelId || undefined },
+          {
+            providerId: prevThread?.providerId ?? (prevProvider || null),
+            modelId: prevThread?.modelId ?? (prevModel || null),
+          }
+        );
       }
     },
-    [adapter, models, selectedModelId]
+    [models, persistThreadSettings]
   );
 
   const setModel = useCallback(
     (modelId: string) => {
+      const prevProvider = selectedProviderIdRef.current;
+      const prevModel = selectedModelIdRef.current;
       setSelectedModelId(modelId);
       const picked = models.find((m) => m.id === modelId);
-      const nextProvider = picked?.provider ?? selectedProviderId;
-      if (picked?.provider && picked.provider !== selectedProviderId) {
+      const nextProvider = picked?.provider ?? prevProvider;
+      if (picked?.provider && picked.provider !== prevProvider) {
         setSelectedProviderId(picked.provider);
       }
       const currentId = activeThreadIdRef.current;
       if (currentId) {
+        const prevThread = threadsRef.current.find((t) => t.id === currentId);
         setThreads((prev) =>
           prev.map((t) =>
             t.id === currentId
@@ -604,29 +975,39 @@ export function useAiWorkspace(
               : t
           )
         );
-        void adapter?.updateThreadSettings?.(currentId, {
-          providerId: nextProvider || undefined,
-          modelId,
-        });
+        persistThreadSettings(
+          currentId,
+          { providerId: nextProvider || undefined, modelId },
+          {
+            providerId: prevThread?.providerId ?? (prevProvider || null),
+            modelId: prevThread?.modelId ?? (prevModel || null),
+          }
+        );
       }
     },
-    [adapter, models, selectedProviderId]
+    [models, persistThreadSettings]
   );
 
   const setEffort = useCallback(
     (nextEffort: ReasoningEffort) => {
+      const prevEffort = effortRef.current;
       setEffortState(nextEffort);
       const currentId = activeThreadIdRef.current;
       if (currentId) {
+        const prevThread = threadsRef.current.find((t) => t.id === currentId);
         setThreads((prev) =>
           prev.map((t) =>
             t.id === currentId ? { ...t, effort: nextEffort } : t
           )
         );
-        void adapter?.updateThreadSettings?.(currentId, { effort: nextEffort });
+        persistThreadSettings(
+          currentId,
+          { effort: nextEffort },
+          { effort: prevThread?.effort ?? prevEffort }
+        );
       }
     },
-    [adapter]
+    [persistThreadSettings]
   );
 
   const runStream = useCallback(
@@ -640,7 +1021,7 @@ export function useAiWorkspace(
         const err = new Error(
           "No StreamTransport configured. Pass a transport such as createSseStreamTransport('/api/chat')."
         );
-        reportError(err);
+        reportError(err, "stream");
         setStatus("error");
         return;
       }
@@ -669,51 +1050,99 @@ export function useAiWorkspace(
         [initialStorageKey]: [...opts.baseMessages, assistantPlaceholder],
       }));
 
-      setError(null);
-      streamingRef.current = true;
-      setStatus("streaming");
-
+      const gen = ++streamGenRef.current;
       const controller = new AbortController();
       abortRef.current = controller;
+      streamingRef.current = true;
+      activeStreamBucketRef.current = initialStorageKey;
+      activeStreamAssistantIdRef.current = assistantMsgId;
+      setError(null);
+      setErrorSource(null);
+      setStatus("streaming");
+
+      const isCurrentStream = () =>
+        !controller.signal.aborted &&
+        streamGenRef.current === gen &&
+        abortRef.current === controller;
 
       const promoteUnassignedThread = (newThreadId: string, title?: string) => {
         if (resolvedThreadId === newThreadId) {
           return;
         }
         const previousKey = storageKey;
+        const canPromote =
+          previousKey === UNASSIGNED_THREAD_KEY ||
+          localThreadIdsRef.current.has(previousKey);
+        if (!canPromote) {
+          return;
+        }
+
         storageKey = newThreadId;
         resolvedThreadId = newThreadId;
+        activeStreamBucketRef.current = newThreadId;
+        threadIdRemapRef.current.set(previousKey, newThreadId);
+        localThreadIdsRef.current.delete(previousKey);
+        hydratedThreadIdsRef.current.add(newThreadId);
 
         setMessagesByThread((prev) => {
-          const list = prev[previousKey] ?? [];
-          const next = { ...prev, [newThreadId]: list };
-          if (previousKey === UNASSIGNED_THREAD_KEY) {
-            delete next[UNASSIGNED_THREAD_KEY];
+          const sourceList = prev[previousKey] ?? [];
+          const existingTarget = prev[newThreadId];
+          const next = { ...prev };
+          delete next[previousKey];
+          if (existingTarget && existingTarget.length > 0) {
+            const seenIds = new Set(existingTarget.map((m) => m.id));
+            next[newThreadId] = [
+              ...existingTarget,
+              ...sourceList.filter((m) => !seenIds.has(m.id)),
+            ];
+          } else {
+            next[newThreadId] = sourceList;
           }
           return next;
         });
 
         setThreads((prev) => {
-          if (prev.some((t) => t.id === newThreadId)) {
-            return prev;
+          const hasTarget = prev.some((t) => t.id === newThreadId);
+          const sourceThread = prev.find((t) => t.id === previousKey);
+          const withoutSource = prev.filter((t) => t.id !== previousKey);
+          if (hasTarget) {
+            threadsRef.current = withoutSource;
+            return withoutSource;
           }
-          const created: ChatThread = {
-            id: newThreadId,
-            title: title ?? deriveThreadTitle(opts.prompt),
-            folderId: null,
-            pinned: false,
-            providerId: selectedProviderId || null,
-            modelId: selectedModelId || null,
-            effort,
-            createdAt: nowIso,
-            updatedAt: nowIso,
-          };
-          return [created, ...prev];
+          const promoted: ChatThread = sourceThread
+            ? {
+                ...sourceThread,
+                id: newThreadId,
+                title: title ?? sourceThread.title,
+                updatedAt: nowIso,
+              }
+            : {
+                id: newThreadId,
+                title: title ?? deriveThreadTitle(opts.prompt),
+                folderId: null,
+                pinned: false,
+                providerId: selectedProviderId || null,
+                modelId: selectedModelId || null,
+                effort,
+                createdAt: nowIso,
+                updatedAt: nowIso,
+              };
+          const next = [promoted, ...withoutSource];
+          threadsRef.current = next;
+          return next;
         });
 
+        activeThreadIdRef.current = newThreadId;
         setActiveThreadId(newThreadId);
-        onActiveThreadChange?.(newThreadId);
+        try {
+          onActiveThreadChange?.(newThreadId);
+        } catch {
+          // Do not fail an in-flight stream because of a consumer callback error.
+        }
       };
+
+      let finishedCleanly = false;
+      let finalizedMessage: ChatMessage = latestAssistantMessage;
 
       try {
         const stream = await invokeTransport(transport, {
@@ -727,9 +1156,17 @@ export function useAiWorkspace(
           signal: controller.signal,
         });
 
+        if (!isCurrentStream()) {
+          return;
+        }
+
         for await (const chunk of stream) {
-          if (controller.signal.aborted) {
+          if (!isCurrentStream()) {
             break;
+          }
+
+          if (chunk.type === "error") {
+            throw new Error(chunk.error);
           }
 
           if (chunk.type === "thread-created") {
@@ -741,18 +1178,16 @@ export function useAiWorkspace(
             promoteUnassignedThread(chunk.threadId);
           }
 
-          if (chunk.type === "error") {
-            setError(chunk.error);
-            setStatus("error");
-            onError?.(new Error(chunk.error));
-          }
-
           const previousId = currentAssistantId;
           latestAssistantMessage = applyStreamChunkToMessage(
             latestAssistantMessage,
             chunk
           );
           currentAssistantId = latestAssistantMessage.id;
+          if (currentAssistantId !== previousId) {
+            messageIdRemapRef.current.set(previousId, currentAssistantId);
+            activeStreamAssistantIdRef.current = currentAssistantId;
+          }
 
           const activeBucketKey = storageKey;
           setMessagesByThread((prev) => {
@@ -769,9 +1204,15 @@ export function useAiWorkspace(
           });
         }
 
+        if (!isCurrentStream()) {
+          return;
+        }
+
         // Finalize message status & ensure an untitled/new local thread gets created if backend didn't emit a threadId.
         if (resolvedThreadId === null) {
-          promoteUnassignedThread(createLocalId("thread"));
+          const localId = createLocalId("thread");
+          localThreadIdsRef.current.add(localId);
+          promoteUnassignedThread(localId);
         } else {
           const finalThreadId = resolvedThreadId;
           // Auto-title brand-new "New chat" threads from first prompt.
@@ -792,7 +1233,7 @@ export function useAiWorkspace(
 
         const finalBucketKey = storageKey;
         const finalAssistantId = currentAssistantId;
-        const finalizedMessage: ChatMessage = {
+        finalizedMessage = {
           ...latestAssistantMessage,
           status:
             latestAssistantMessage.status === "error" ? "error" : "complete",
@@ -815,30 +1256,31 @@ export function useAiWorkspace(
         });
 
         setStatus((prev) => (prev === "error" ? "error" : "idle"));
-        onFinish?.({
-          threadId: resolvedThreadId,
-          message: finalizedMessage,
-        });
+        finishedCleanly = true;
       } catch (err) {
-        if (isAbortError(err) || controller.signal.aborted) {
-          const activeBucketKey = storageKey;
-          const finalAssistantId = currentAssistantId;
+        const activeBucketKey = resolveCurrentThreadKey(storageKey);
+        const finalAssistantId = resolveCurrentMessageId(currentAssistantId);
+
+        if (isAbortError(err) || controller.signal.aborted || streamGenRef.current !== gen) {
           setMessagesByThread((prev) => {
-            const list = prev[activeBucketKey] ?? [];
+            const list = prev[activeBucketKey];
+            if (!list) {
+              return prev;
+            }
             return {
               ...prev,
               [activeBucketKey]: list.map((msg) =>
-                msg.id === finalAssistantId
+                msg.id === finalAssistantId && msg.status === "streaming"
                   ? { ...msg, status: "complete" }
                   : msg
               ),
             };
           });
-          setStatus("idle");
+          if (streamGenRef.current === gen) {
+            setStatus("idle");
+          }
         } else {
           const errMessage = extractChatErrorMessage(err);
-          const activeBucketKey = storageKey;
-          const finalAssistantId = currentAssistantId;
           setMessagesByThread((prev) => {
             const list = prev[activeBucketKey] ?? [];
             return {
@@ -850,13 +1292,28 @@ export function useAiWorkspace(
               ),
             };
           });
-          setStatus("error");
-          reportError(err);
+          if (streamGenRef.current === gen) {
+            setStatus("error");
+            reportError(err, "stream");
+          }
         }
       } finally {
         if (abortRef.current === controller) {
           abortRef.current = null;
           streamingRef.current = false;
+          activeStreamBucketRef.current = null;
+          activeStreamAssistantIdRef.current = null;
+        }
+      }
+
+      if (finishedCleanly) {
+        try {
+          onFinish?.({
+            threadId: resolvedThreadId,
+            message: finalizedMessage,
+          });
+        } catch {
+          // Do not rewrite completed message status when consumer onFinish throws.
         }
       }
     },
@@ -864,9 +1321,10 @@ export function useAiWorkspace(
       activeModel?.id,
       effort,
       onActiveThreadChange,
-      onError,
       onFinish,
       reportError,
+      resolveCurrentMessageId,
+      resolveCurrentThreadKey,
       selectedModelId,
       selectedProviderId,
       transport,
@@ -877,11 +1335,27 @@ export function useAiWorkspace(
     async (promptText?: string) => {
       const raw = promptText !== undefined ? promptText : draft;
       const trimmed = raw.trim();
-      if (!trimmed || streamingRef.current || status === "streaming") {
+      const currentThreadId = activeThreadIdRef.current;
+
+      if (
+        !trimmed ||
+        streamingRef.current ||
+        status === "streaming" ||
+        (loadingThreadIdRef.current !== null &&
+          loadingThreadIdRef.current === currentThreadId)
+      ) {
         return;
       }
 
-      const currentThreadId = activeThreadIdRef.current;
+      if (!transport) {
+        const err = new Error(
+          "No StreamTransport configured. Pass a transport such as createSseStreamTransport('/api/chat')."
+        );
+        reportError(err, "stream");
+        setStatus("error");
+        return;
+      }
+
       const currentKey = currentThreadId ?? UNASSIGNED_THREAD_KEY;
       const existing = messagesByThreadRef.current[currentKey] ?? [];
 
@@ -904,15 +1378,20 @@ export function useAiWorkspace(
         regenerate: false,
       });
     },
-    [draft, runStream, status]
+    [draft, reportError, runStream, status, transport]
   );
 
   const regenerate = useCallback(async () => {
-    if (streamingRef.current || status === "streaming") {
+    const currentThreadId = activeThreadIdRef.current;
+    if (
+      streamingRef.current ||
+      status === "streaming" ||
+      (loadingThreadIdRef.current !== null &&
+        loadingThreadIdRef.current === currentThreadId)
+    ) {
       return;
     }
 
-    const currentThreadId = activeThreadIdRef.current;
     const currentKey = currentThreadId ?? UNASSIGNED_THREAD_KEY;
     const currentList = messagesByThreadRef.current[currentKey] ?? [];
 
@@ -945,22 +1424,33 @@ export function useAiWorkspace(
 
   const approveToolCall = useCallback(
     async (decision: Omit<ToolApprovalDecision, "threadId">) => {
-      const currentThreadId = activeThreadIdRef.current;
-      const currentKey = currentThreadId ?? UNASSIGNED_THREAD_KEY;
-      setApprovingId(decision.approvalId);
+      const capturedThreadId = activeThreadIdRef.current;
+      const capturedKey = capturedThreadId ?? UNASSIGNED_THREAD_KEY;
+      const approvalKey = decision.approvalId;
+
+      setPendingApprovalIds((prev) => {
+        const next = new Set(prev);
+        next.add(approvalKey);
+        return next;
+      });
 
       try {
         const updatedMessage = await adapter?.approveToolCall?.({
-          threadId: currentThreadId,
+          threadId: capturedThreadId,
           ...decision,
         });
 
+        const resolvedKey = resolveCurrentThreadKey(capturedKey);
+        const resolvedMsgId = resolveCurrentMessageId(decision.messageId);
+
         setMessagesByThread((prev) => {
-          const list = prev[currentKey] ?? [];
+          const targetBucket =
+            prev[resolvedKey] !== undefined ? resolvedKey : capturedKey;
+          const list = prev[targetBucket] ?? [];
           return {
             ...prev,
-            [currentKey]: list.map((msg) => {
-              if (msg.id !== decision.messageId) {
+            [targetBucket]: list.map((msg) => {
+              if (msg.id !== resolvedMsgId && msg.id !== decision.messageId) {
                 return msg;
               }
               if (updatedMessage) {
@@ -992,12 +1482,19 @@ export function useAiWorkspace(
           };
         });
       } catch (err) {
-        reportError(err);
+        reportError(err, "persistence");
       } finally {
-        setApprovingId(null);
+        setPendingApprovalIds((prev) => {
+          if (!prev.has(approvalKey)) {
+            return prev;
+          }
+          const next = new Set(prev);
+          next.delete(approvalKey);
+          return next;
+        });
       }
     },
-    [adapter, reportError]
+    [adapter, reportError, resolveCurrentMessageId, resolveCurrentThreadKey]
   );
 
   return {
@@ -1020,8 +1517,10 @@ export function useAiWorkspace(
     status,
     isStreaming,
     error,
+    errorSource,
     clearError,
     approvingId,
+    pendingApprovalIds,
 
     selectThread,
     createThread,

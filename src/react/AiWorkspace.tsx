@@ -365,7 +365,8 @@ function AiWorkspaceShell({
             </div>
 
             <div style={{ display: "inline-flex", alignItems: "center", gap: "0.375rem" }}>
-              {workspace.messages.some((m) => m.role === "user") &&
+              {workspace.errorSource === "stream" &&
+                workspace.messages.some((m) => m.role === "user") &&
                 !workspace.isStreaming && (
                   <button
                     type="button"
@@ -410,6 +411,7 @@ function AiWorkspaceShell({
           isStreaming={workspace.isStreaming}
           isLoading={workspace.isLoadingMessages}
           approvingId={workspace.approvingId}
+          pendingApprovalIds={workspace.pendingApprovalIds}
           starterPrompts={starterPrompts}
           starterHeading={starterHeading}
           starterSubheading={starterSubheading}
@@ -439,7 +441,13 @@ function AiWorkspaceShell({
           }}
           onStop={workspace.stop}
           isStreaming={workspace.isStreaming}
-          disabled={composerDisabled || showCreditWarning || showProviderWarning}
+          disabled={
+            composerDisabled ||
+            showCreditWarning ||
+            showProviderWarning ||
+            workspace.isLoadingMessages
+          }
+          controlsDisabled={composerDisabled}
           placeholder={computedPlaceholder}
           submitOn={submitOn}
           providers={workspace.providers}

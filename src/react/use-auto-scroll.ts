@@ -37,7 +37,7 @@ export function useConversationAutoScroll(
     }
     const distanceFromBottom =
       container.scrollHeight - container.scrollTop - container.clientHeight;
-    isFollowingRef.current = distanceFromBottom < thresholdPx;
+    isFollowingRef.current = distanceFromBottom <= Math.max(0, thresholdPx);
   }, [thresholdPx]);
 
   useEffect(() => {

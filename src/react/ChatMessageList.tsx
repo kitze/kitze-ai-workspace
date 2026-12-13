@@ -27,6 +27,7 @@ export interface MessageContentRenderContext {
 export interface MessagePartsRenderContext {
   isStreaming: boolean;
   approvingId: string | null;
+  pendingApprovalIds?: ReadonlySet<string>;
   onToolApproval?: (decision: Omit<ToolApprovalDecision, "threadId">) => void;
 }
 
@@ -43,6 +44,7 @@ export interface ChatMessageItemProps {
   isStreaming?: boolean;
   isLastAssistantMessage?: boolean;
   approvingId?: string | null;
+  pendingApprovalIds?: ReadonlySet<string>;
   onToolApproval?: (decision: Omit<ToolApprovalDecision, "threadId">) => void;
   onRegenerate?: () => void;
   onCopy?: (content: string, message: ChatMessage) => void;
@@ -79,6 +81,7 @@ export function ChatMessageItem({
   isStreaming = false,
   isLastAssistantMessage = false,
   approvingId = null,
+  pendingApprovalIds,
   onToolApproval,
   onRegenerate,
   onCopy,
@@ -92,13 +95,65 @@ export function ChatMessageItem({
   const [copied, setCopied] = useState(false);
 
   const parts = message.parts ?? [];
-  const toolInputs = parts.filter((part) => part.type === "tool-input-available");
-  const toolOutputs = parts.filter(
-    (part) => part.type === "tool-output-available"
-  );
-  const approvalParts = parts.filter(
-    (part) => part.type === "tool-approval-request"
-  );
+
+  interface NormalizedToolCard {
+    key: string;
+    toolCallId?: string;
+    toolName: string;
+    input?: unknown;
+    outputPart?: ChatMessagePart;
+    approvalPart?: ChatMessagePart;
+  }
+
+  const toolCards: NormalizedToolCard[] = [];
+  const cardByCallId = new Map<string, NormalizedToolCard>();
+
+  for (let i = 0; i < parts.length; i += 1) {
+    const part = parts[i];
+    if (!part) {
+      continue;
+    }
+    if (
+      part.type !== "tool-input-available" &&
+      part.type !== "tool-output-available" &&
+      part.type !== "tool-approval-request"
+    ) {
+      continue;
+    }
+
+    let card: NormalizedToolCard | undefined = part.toolCallId
+      ? cardByCallId.get(part.toolCallId)
+      : undefined;
+
+    if (!card) {
+      card = {
+        key: part.toolCallId ?? part.approvalId ?? `tool-${i}`,
+        toolCallId: part.toolCallId,
+        toolName: part.toolName ?? "tool",
+      };
+      toolCards.push(card);
+      if (part.toolCallId) {
+        cardByCallId.set(part.toolCallId, card);
+      }
+    }
+
+    if (part.toolName && card.toolName === "tool") {
+      card.toolName = part.toolName;
+    }
+
+    if (part.type === "tool-input-available") {
+      if (part.input !== undefined) {
+        card.input = part.input;
+      }
+    } else if (part.type === "tool-output-available") {
+      card.outputPart = part;
+    } else if (part.type === "tool-approval-request") {
+      card.approvalPart = part;
+      if (card.input === undefined && part.input !== undefined) {
+        card.input = part.input;
+      }
+    }
+  }
 
   const handleCopy = async () => {
     if (onCopy) {
@@ -206,31 +261,25 @@ export function ChatMessageItem({
             ? renderMessageParts(parts, message, {
                 isStreaming,
                 approvingId,
+                pendingApprovalIds,
                 onToolApproval,
               })
-            : toolInputs.map((callPart, index) => {
-                const callId = callPart.toolCallId ?? `tool-${index}`;
-                const outputPart = toolOutputs.find(
-                  (part) =>
-                    part.toolCallId && part.toolCallId === callPart.toolCallId
-                );
-                const approvalPart = approvalParts.find(
-                  (part) =>
-                    part.toolCallId && part.toolCallId === callPart.toolCallId
-                );
+            : toolCards.map((card) => {
+                const { outputPart, approvalPart } = card;
                 const approvalStatus = approvalPart
                   ? resolveApprovalStatus(message, approvalPart)
                   : null;
                 const isDeciding = Boolean(
                   approvalPart?.approvalId &&
-                    approvingId === approvalPart.approvalId
+                    (approvingId === approvalPart.approvalId ||
+                      pendingApprovalIds?.has(approvalPart.approvalId))
                 );
 
                 return (
                   <div
-                    key={callId}
+                    key={card.key}
                     data-kitze-ai-tool-card=""
-                    data-tool-name={callPart.toolName ?? "tool"}
+                    data-tool-name={card.toolName}
                     style={{
                       border: "1px solid currentColor",
                       borderRadius: "0.625rem",
@@ -248,7 +297,7 @@ export function ChatMessageItem({
                         fontWeight: 600,
                       }}
                     >
-                      <code>{callPart.toolName ?? "tool"}</code>
+                      <code>{card.toolName}</code>
                       {approvalStatus && (
                         <span data-kitze-ai-approval-status={approvalStatus}>
                           {approvalStatus === "pending"
@@ -261,7 +310,7 @@ export function ChatMessageItem({
                       {!approvalStatus && outputPart && <span>Completed</span>}
                     </div>
 
-                    {callPart.input !== undefined && (
+                    {card.input !== undefined && (
                       <pre
                         style={{
                           margin: "0 0 0.5rem",
@@ -270,7 +319,7 @@ export function ChatMessageItem({
                           fontSize: "0.75rem",
                         }}
                       >
-                        {formatJsonPreview(callPart.input)}
+                        {formatJsonPreview(card.input)}
                       </pre>
                     )}
 
@@ -437,6 +486,7 @@ export interface ChatMessageListProps {
   isLoading?: boolean;
   autoScroll?: boolean;
   approvingId?: string | null;
+  pendingApprovalIds?: ReadonlySet<string>;
   starterPrompts?: readonly StarterPrompt[];
   starterHeading?: ReactNode;
   starterSubheading?: ReactNode;
@@ -469,6 +519,7 @@ export function ChatMessageList({
   isLoading = false,
   autoScroll = true,
   approvingId = null,
+  pendingApprovalIds,
   starterPrompts = [],
   starterHeading,
   starterSubheading,
@@ -578,6 +629,7 @@ export function ChatMessageList({
                 isStreaming={msgStreaming}
                 isLastAssistantMessage={isLastAssistantMessage}
                 approvingId={approvingId}
+                pendingApprovalIds={pendingApprovalIds}
                 onToolApproval={onToolApproval}
                 onRegenerate={onRegenerate}
                 onCopy={onCopyMessage}

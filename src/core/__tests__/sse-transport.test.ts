@@ -110,6 +110,21 @@ describe("parseSseEventBlock", () => {
       parseSseEventBlock('data: {"type":"error","error":"Quota exceeded"}', custom)
     ).toEqual([{ type: "error", error: "Quota exceeded" }]);
   });
+
+  it("preserves leading/trailing whitespace and numeric/boolean plain-text SSE frames", () => {
+    expect(parseSseEventBlock("data: Hello ")).toEqual([
+      { type: "text-delta", delta: "Hello " },
+    ]);
+    expect(parseSseEventBlock("data:  world")).toEqual([
+      { type: "text-delta", delta: " world" },
+    ]);
+    expect(parseSseEventBlock("data: 42")).toEqual([
+      { type: "text-delta", delta: "42" },
+    ]);
+    expect(parseSseEventBlock("data: true")).toEqual([
+      { type: "text-delta", delta: "true" },
+    ]);
+  });
 });
 
 describe("createSseStreamTransport", () => {
@@ -196,6 +211,67 @@ describe("createSseStreamTransport", () => {
         // consume
       }
     }).rejects.toThrow("Insufficient AI credits");
+  });
+
+  it("stops immediately on [DONE] without waiting for EOF and cancels reader on early break", async () => {
+    const encoder = new TextEncoder();
+    const cancelSpy = vi.fn().mockResolvedValue(undefined);
+    let pulledOnce = false;
+    const hangingStream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (!pulledOnce) {
+          pulledOnce = true;
+          controller.enqueue(
+            encoder.encode(
+              'data: {"type":"text-delta","delta":"Final"}\n\ndata: [DONE]\n\n'
+            )
+          );
+        }
+        // Intentionally never close the stream
+      },
+      cancel: cancelSpy,
+    });
+
+    const fetchMock = vi.fn<typeof globalThis.fetch>().mockResolvedValue(
+      new Response(hangingStream, {
+        status: 200,
+        headers: { "Content-Type": "text/event-stream" },
+      })
+    );
+
+    const transport = createSseStreamTransport("/api/chat", { fetch: fetchMock });
+    const chunks: StreamChunk[] = [];
+    for await (const chunk of transport.send({
+      threadId: "t1",
+      message: "Hi",
+      messages: [],
+      signal: new AbortController().signal,
+    })) {
+      chunks.push(chunk);
+    }
+    expect(chunks).toEqual([{ type: "text-delta", delta: "Final" }]);
+    expect(cancelSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects non-streaming 200 JSON responses instead of silently returning empty reply", async () => {
+    const fetchMock = vi.fn<typeof globalThis.fetch>().mockResolvedValue(
+      new Response(JSON.stringify({ id: "cmpl-1", choices: [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      })
+    );
+
+    const transport = createSseStreamTransport("/api/chat", { fetch: fetchMock });
+    await expect(async () => {
+      for await (const _chunk of transport.send({
+        threadId: "t1",
+        message: "Hi",
+        messages: [],
+        signal: new AbortController().signal,
+      })) {
+        // consume
+      }
+    }).rejects.toThrow(/streaming SSE/i);
   });
 });
 

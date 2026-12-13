@@ -1,6 +1,6 @@
 {
   "name": "@kitze/ai-workspace",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Framework-agnostic React 19 multi-thread AI chat workspace with folders, sidebar CRUD, model and effort picker, starter prompts, and SSE streaming transport",
   "type": "module",
   "sideEffects": false,

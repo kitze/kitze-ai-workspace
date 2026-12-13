@@ -38,6 +38,8 @@ export interface ChatComposerProps {
   onStop?: () => void;
   isStreaming?: boolean;
   disabled?: boolean;
+  /** Disable provider/model/effort selectors independently of prompt submission. Defaults to `disabled`. */
+  controlsDisabled?: boolean;
   placeholder?: string;
   /** `"enter"` submits on Enter (or Cmd/Ctrl+Enter); `"mod-enter"` submits only on Cmd/Ctrl+Enter. */
   submitOn?: "enter" | "mod-enter";
@@ -69,6 +71,7 @@ export function ChatComposer({
   onStop,
   isStreaming = false,
   disabled = false,
+  controlsDisabled,
   placeholder = "Message AI assistant...",
   submitOn = "enter",
   maxTextareaHeight = 200,
@@ -133,6 +136,7 @@ export function ChatComposer({
     effortOptions.length > 0 &&
     activeModel?.supportsReasoning !== false;
 
+  const selectorsDisabled = (controlsDisabled ?? disabled) || isStreaming;
   const canSubmit = !disabled && !isStreaming && value.trim().length > 0;
 
   const triggerSubmit = () => {
@@ -250,7 +254,7 @@ export function ChatComposer({
                   data-kitze-ai-provider-select=""
                   className={classNames?.select}
                   value={selectedProviderId ?? providers[0]?.id ?? ""}
-                  disabled={disabled || isStreaming}
+                  disabled={selectorsDisabled}
                   onChange={(event) => onProviderChange(event.target.value)}
                   style={{ fontSize: "0.8rem", padding: "0.25rem 0.5rem" }}
                 >
@@ -268,7 +272,7 @@ export function ChatComposer({
                   data-kitze-ai-model-select=""
                   className={classNames?.select}
                   value={selectedModelId ?? filteredModels[0]?.id ?? ""}
-                  disabled={disabled || isStreaming}
+                  disabled={selectorsDisabled}
                   onChange={(event) => onModelChange(event.target.value)}
                   style={{ fontSize: "0.8rem", padding: "0.25rem 0.5rem" }}
                 >
@@ -296,7 +300,7 @@ export function ChatComposer({
                   data-kitze-ai-effort-select=""
                   className={classNames?.select}
                   value={effort}
-                  disabled={disabled || isStreaming}
+                  disabled={selectorsDisabled}
                   onChange={(event) =>
                     onEffortChange(event.target.value as ReasoningEffort)
                   }
